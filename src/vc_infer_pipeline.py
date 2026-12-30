@@ -19,6 +19,8 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 now_dir = os.path.join(BASE_DIR, 'src')
 sys.path.append(now_dir)
 
+from vc_dsp import clean_f0, find_split_points, join_chunks, match_loudness
+
 bh, ah = signal.butter(N=5, Wn=48, btype="high", fs=16000)
 
 input_audio_path2wav = {}
@@ -36,28 +38,6 @@ def cache_harvest_f0(input_audio_path, fs, f0max, f0min, frame_period):
     )
     f0 = pyworld.stonemask(audio, f0, t, fs)
     return f0
-
-
-def change_rms(data1, sr1, data2, sr2, rate):  # 1是输入音频，2是输出音频,rate是2的占比
-    # print(data1.max(),data2.max())
-    rms1 = librosa.feature.rms(
-        y=data1, frame_length=sr1 // 2 * 2, hop_length=sr1 // 2
-    )  # 每半秒一个点
-    rms2 = librosa.feature.rms(y=data2, frame_length=sr2 // 2 * 2, hop_length=sr2 // 2)
-    rms1 = torch.from_numpy(rms1).float()
-    rms1 = F.interpolate(
-        rms1.unsqueeze(0), size=data2.shape[0], mode="linear"
-    ).squeeze()
-    rms2 = torch.from_numpy(rms2).float()
-    rms2 = F.interpolate(
-        rms2.unsqueeze(0), size=data2.shape[0], mode="linear"
-    ).squeeze()
-    rms2 = torch.max(rms2, torch.zeros_like(rms2) + 1e-6)
-    data2 *= (
-        torch.pow(rms1, torch.tensor(1 - rate))
-        * torch.pow(rms2, torch.tensor(rate - 1))
-    ).numpy()
-    return data2
 
 
 class VC(object):
@@ -343,6 +323,7 @@ class VC(object):
                 time_step,
             )
 
+        f0 = clean_f0(f0)
         f0 *= pow(2, f0_up_key / 12)
         # with open("test.txt","w")as f:f.write("\n".join([str(i)for i in f0.tolist()]))
         tf0 = self.sr // self.window  # 每秒f0点数
@@ -428,7 +409,8 @@ class VC(object):
             # npy = big_npy[I.squeeze()]
 
             score, ix = index.search(npy, k=8)
-            weight = np.square(1 / score)
+            # An exact match has distance 0, which would turn the whole chunk into NaNs
+            weight = np.square(1 / np.maximum(score, 1e-6))
             weight /= weight.sum(axis=1, keepdims=True)
             npy = np.sum(big_npy[ix] * np.expand_dims(weight, axis=2), axis=1)
 
@@ -520,24 +502,9 @@ class VC(object):
         else:
             index = big_npy = None
         audio = signal.filtfilt(bh, ah, audio)
-        audio_pad = np.pad(audio, (self.window // 2, self.window // 2), mode="reflect")
         opt_ts = []
-        if audio_pad.shape[0] > self.t_max:
-            audio_sum = np.zeros_like(audio)
-            for i in range(self.window):
-                audio_sum += audio_pad[i : i - self.window]
-            for t in range(self.t_center, audio.shape[0], self.t_center):
-                opt_ts.append(
-                    t
-                    - self.t_query
-                    + np.where(
-                        np.abs(audio_sum[t - self.t_query : t + self.t_query])
-                        == np.abs(audio_sum[t - self.t_query : t + self.t_query]).min()
-                    )[0][0]
-                )
-        s = 0
-        audio_opt = []
-        t = None
+        if audio.shape[0] > self.t_max:
+            opt_ts = find_split_points(audio, self.t_center, self.t_query, self.sr // 10)
         t1 = ttime()
         audio_pad = np.pad(audio, (self.t_pad, self.t_pad), mode="reflect")
         p_len = audio_pad.shape[0] // self.window
@@ -573,80 +540,39 @@ class VC(object):
             pitchf = torch.tensor(pitchf, device=self.device).unsqueeze(0).float()
         t2 = ttime()
         times[1] += t2 - t1
-        for t in opt_ts:
-            t = t // self.window * self.window
-            if if_f0 == 1:
-                audio_opt.append(
-                    self.vc(
-                        model,
-                        net_g,
-                        sid,
-                        audio_pad[s : t + self.t_pad2 + self.window],
-                        pitch[:, s // self.window : (t + self.t_pad2) // self.window],
-                        pitchf[:, s // self.window : (t + self.t_pad2) // self.window],
-                        times,
-                        index,
-                        big_npy,
-                        index_rate,
-                        version,
-                        protect,
-                    )[self.t_pad_tgt : -self.t_pad_tgt]
-                )
-            else:
-                audio_opt.append(
-                    self.vc(
-                        model,
-                        net_g,
-                        sid,
-                        audio_pad[s : t + self.t_pad2 + self.window],
-                        None,
-                        None,
-                        times,
-                        index,
-                        big_npy,
-                        index_rate,
-                        version,
-                        protect,
-                    )[self.t_pad_tgt : -self.t_pad_tgt]
-                )
-            s = t
-        if if_f0 == 1:
-            audio_opt.append(
-                self.vc(
-                    model,
-                    net_g,
-                    sid,
-                    audio_pad[t:],
-                    pitch[:, t // self.window :] if t is not None else pitch,
-                    pitchf[:, t // self.window :] if t is not None else pitchf,
-                    times,
-                    index,
-                    big_npy,
-                    index_rate,
-                    version,
-                    protect,
-                )[self.t_pad_tgt : -self.t_pad_tgt]
+        # Chunk i converts audio[bounds[i]:bounds[i + 1]], with t_pad of context on either side
+        bounds = [0] + [t // self.window * self.window for t in opt_ts] + [audio.shape[0]]
+        half_fade = tgt_sr // 50  # 20 ms either side of a seam
+        audio_opt = []
+        for i, (s, t) in enumerate(zip(bounds[:-1], bounds[1:])):
+            last = i == len(bounds) - 2
+            audio_stop = None if last else t + self.t_pad2 + self.window
+            pitch_stop = None if last else (t + self.t_pad2) // self.window
+            converted = self.vc(
+                model,
+                net_g,
+                sid,
+                audio_pad[s:audio_stop],
+                pitch[:, s // self.window : pitch_stop] if if_f0 == 1 else None,
+                pitchf[:, s // self.window : pitch_stop] if if_f0 == 1 else None,
+                times,
+                index,
+                big_npy,
+                index_rate,
+                version,
+                protect,
             )
-        else:
-            audio_opt.append(
-                self.vc(
-                    model,
-                    net_g,
-                    sid,
-                    audio_pad[t:],
-                    None,
-                    None,
-                    times,
-                    index,
-                    big_npy,
-                    index_rate,
-                    version,
-                    protect,
-                )[self.t_pad_tgt : -self.t_pad_tgt]
-            )
-        audio_opt = np.concatenate(audio_opt)
+            # Take each chunk by position, running half_fade into the context past every seam.
+            # The model returns a frame or two less than it was given, so trimming t_pad off the
+            # end instead would cut that time out of the song at every seam.
+            lead = half_fade if i > 0 else 0
+            tail = 0 if last else half_fade
+            length = lead + round(t * tgt_sr / self.sr) - round(s * tgt_sr / self.sr) + tail
+            piece = converted[self.t_pad_tgt - lead :][:length]
+            audio_opt.append(np.pad(piece, (0, length - piece.shape[0])))
+        audio_opt = join_chunks(audio_opt, half_fade)
         if rms_mix_rate != 1:
-            audio_opt = change_rms(audio, 16000, audio_opt, tgt_sr, rms_mix_rate)
+            audio_opt = match_loudness(audio, self.sr, audio_opt, tgt_sr, rms_mix_rate)
         if resample_sr >= 16000 and tgt_sr != resample_sr:
             audio_opt = librosa.resample(
                 audio_opt, orig_sr=tgt_sr, target_sr=resample_sr

@@ -43,6 +43,10 @@ output_dir = os.path.join(BASE_DIR, 'song_output')
 # Records which separation models produced the cached stems in a song directory
 SEPARATION_MANIFEST = 'separation.json'
 
+# Part of the cached AI vocals' file name. Bump it when the conversion code changes what the
+# same settings produce, so vocals converted by older code aren't reused.
+CONVERSION_REVISION = 2
+
 
 def get_youtube_video_id(url, ignore_playlist=True):
     """
@@ -395,7 +399,7 @@ def song_cover_pipeline(song_input, voice_model, pitch_change, keep_files,
 
         song_base_name = os.path.splitext(os.path.basename(orig_song_path))[0]
         pitch_change = pitch_change * 12 + pitch_change_all
-        ai_vocals_path = os.path.join(song_dir, f'{song_base_name}_{voice_model}_p{pitch_change}_i{index_rate}_fr{filter_radius}_rms{rms_mix_rate}_pro{protect}_{f0_method}{"" if f0_method != "mangio-crepe" else f"_{crepe_hop_length}"}.wav')
+        ai_vocals_path = os.path.join(song_dir, f'{song_base_name}_{voice_model}_p{pitch_change}_i{index_rate}_fr{filter_radius}_rms{rms_mix_rate}_pro{protect}_{f0_method}{"" if f0_method != "mangio-crepe" else f"_{crepe_hop_length}"}_r{CONVERSION_REVISION}.wav')
         ai_cover_path = os.path.join(song_dir, f'{song_base_name} ({voice_model} Ver).{output_format}')
 
         # AI vocals converted from another model's stems are stale even if the RVC settings match
